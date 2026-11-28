@@ -10,11 +10,12 @@ NetWatch monitors distributed infrastructure across isolated management (`MGMT_N
 
 See **[docs/architecture.md](docs/architecture.md)** for the architecture diagram, the addressing plan and the list of indicators (planning S1).
 
-
 - **Control Plane (`control_plane/`):** Two active-passive FastAPI + gRPC replicas (`control-plane-1` on `:8000`, `control-plane-2` on `:8001`) using PostgreSQL advisory-lock leader election (`leader_epoch`) and fenced database writes (`elector.fenced_execute`).
 - **Node Agents (`agent/`):** Outbound-only mTLS gRPC heartbeats (every 5s). Each heartbeat Ack carries probe commands and the current **peer list** (every other live node's `DATA_NET` address, so nodes need no hard-coded peers). The agent also runs ICMP peer probes (`ActiveProber`), collects host and per-interface metrics from `/proc` and `/sys` (name, MAC, IPs, oper state, bytes/errors/drops), and keeps a 1,000-tick in-memory ring buffer so no telemetry is lost during a NATS outage.
 - **Ingestion & Bitemporal Storage (`worker/`, `db/`):** NATS JetStream (`TELEMETRY` stream) feeding a deduplicating batch worker (`boot_id`, `seq_id`) into PostgreSQL 16 + TimescaleDB hypertables with non-overlapping bitemporal `tstzrange` intervals (`valid_during`, `recorded_during`).
-- **Web Console (`control_plane/ui/`):** Live Cytoscape.js topology map showing declared vs. observed links, drift highlights, a bitemporal time-travel slider, and operator controls (`Trace`, `Diagnose`, `Approve/Reject`, `Revoke`).
+- **Web Console (`control_plane/ui/`):** a sign-in page (`/login`) and a console with a live Cytoscape.js topology map (declared vs. observed links, drift highlights), a bitemporal time-travel slider, node charts, a topology editor, and operator controls (`Trace`, `Diagnose drift`, `AI diagnose`, `Apply/Dismiss` fixes, `Revoke`).
+- **AI Diagnosis (`ai_worker/`):** a sandboxed, read-only Gemini worker that explains the network state; every finding must cite evidence, and the citations are verified.
+- **Monitoring Baseline (`snmp/`, `prometheus/`, `grafana/`):** a permanent read-only SNMP agent on every node, Prometheus scraping SNMP (through `snmp-exporter`), `node_exporter` and NetWatch's own `/metrics`, and two Grafana dashboards that compare classic SNMP monitoring (T0) with NetWatch (T1).
 
 ## Project Structure
 
@@ -32,35 +33,62 @@ netwatch/
 ├── worker/              # NATS JetStream consumer & TimescaleDB staging upsert worker
 ├── ai_worker/           # Read-only Gemini diagnosis service (evidence, structured output, citation checks)
 ├── certs/               # PKI helpers (CA, server certs, node CSR signing); generated keys are gitignored
-├── scripts/             # PKI bootstrap (gen_certs.py), proto codegen, and fault-injection verification
-├── tests/               # Unit and integration test suite
-└── docker-compose.yml   # Full 10-container local topology (DB, NATS, 2 CPs, worker, 5 nodes)
+├── snmp/                # snmpd.conf: read-only SNMP agent on every node (MGMT_NET only)
+├── prometheus/          # prometheus.yml: scrape jobs for SNMP, node_exporter and NetWatch /metrics
+├── grafana/             # Provisioned datasource and the T0 (SNMP) / T1 (NetWatch) dashboards
+├── scripts/             # PKI bootstrap, proto codegen, demo.py, chaos.py, benchmark.py, fault-injection check
+├── docs/                # Architecture & addressing plan, demo scenario, benchmark report, packet captures
+├── requirements/        # Pinned Python dependencies per service
+├── tests/               # Unit test suite (60 tests)
+├── .github/workflows/   # CI: unit tests, then the full stack on a fresh runner
+└── docker-compose.yml   # Full local topology: 14 long-running containers + the one-shot cert-init
 ```
 
 ---
 
-## Quick Start & Running the Stack
+## Quick Start (step by step)
 
-### Prerequisites
+### Step 1 · Install the prerequisites
 
-- Docker Engine & Docker Compose v2+
-- PowerShell 7+ (or Windows PowerShell 5.1) and Python 3.12+ (for local unit tests)
+| Tool | Used for | Check it with |
+| --- | --- | --- |
+| **Docker Desktop** (Windows/macOS) or Docker Engine + Compose v2 (Linux) | runs the whole stack | `docker compose version` |
+| **Git** | getting the code | `git --version` |
+| **Python 3.12+** | the demo, chaos and benchmark scripts (standard library only) and the unit tests | `python --version` |
 
-**Configuration (optional):** every setting has a dev default. To override passwords, the join token or the JWT secret, copy `.env.example` to `.env` and edit it; Compose reads `.env` automatically.
+Start Docker Desktop and wait until it says it is running. These ports must be free on the host: `8000`, `8001`, `3000`, `9090`, `5432`, `4222`, `8222`. The commands below are for PowerShell; on Linux or macOS they are the same, except `Copy-Item` becomes `cp`.
+
+### Step 2 · Get the code
+
+```powershell
+git clone https://github.com/ryn-is-not-available/netwatch.git
+```
+```powershell
+cd netwatch
+```
+
+### Step 3 · Configure (optional)
+
+Every setting has a working dev default, so this step can be skipped for a local test. To change a value, copy the example file and edit `.env`; Compose reads it automatically:
 
 ```powershell
 Copy-Item .env.example .env
 ```
 
-**Health:** each container has a real healthcheck. Control planes report healthy when the REST API answers. Nodes are healthy while the control plane accepts their heartbeats, so a revoked or partitioned node shows as `unhealthy`. The worker is healthy while its ingest loop runs with a working database connection.
+| Setting | Default | What it is |
+| --- | --- | --- |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / `netwatch-admin-dev` | first console administrator |
+| `GRAFANA_ADMIN_PASSWORD` | `netwatch-grafana-dev` | Grafana `admin` password |
+| `GEMINI_API_KEY` | empty | enables **AI diagnose** (optional; see *AI diagnosis*) |
+| `JWT_SECRET`, `JOIN_TOKEN`, database and NATS passwords | dev values | change all of them before exposing the stack beyond localhost |
 
-### 1. Start All Services
-
-Build and launch TimescaleDB, NATS JetStream, `control-plane-1`, `control-plane-2`, `netwatch-worker`, and `node-1` through `node-5`:
+### Step 4 · Start the stack
 
 ```powershell
 docker compose up -d --build
 ```
+
+This builds the images and starts TimescaleDB, NATS JetStream, `control-plane-1` and `control-plane-2`, the ingestion worker, the AI worker, `snmp-exporter`, Prometheus, Grafana, and `node-1` to `node-5`. The first build takes a few minutes; after that, a start from empty volumes reaches five healthy nodes in about 30 s and a fully observed mesh in about 46 s (see `docs/BENCHMARK.md`).
 
 On the first run, the one-shot `cert-init` container creates the PKI in `certs/` (Root CA, control-plane and NATS server certificates, and `certs/public/ca.crt`) before the control planes start. Later runs keep the existing files. Generated keys and certificates are gitignored and never committed.
 
@@ -76,13 +104,62 @@ To rotate the PKI, stop the stack, delete the generated `*.key`/`*.crt` files an
 
 > **Telemetry security:** NATS requires TLS for every client (`tls://` URLs, verified against the NetWatch CA). Agents share one NATS user, so each agent also signs every telemetry message with the private key behind its enrolled client certificate (`Netwatch-Sig` header). Before writing anything, the worker checks three things: the subject `telemetry.<node>` matches the payload's `node_id`, the node is enrolled and not revoked, and the signature verifies against the certificate stored at enrollment. It also accepts the previous certificate, so a 24h key rotation drops nothing. Messages that fail are discarded and logged.
 
-Verify all 10 long-running containers are up (`cert-init` shows as exited with code 0):
+### Step 5 · Check that everything runs
 
 ```powershell
 docker compose ps -a
 ```
 
-### 2. Service Endpoints
+You should see 14 long-running containers. The 11 that have a healthcheck (database, NATS, both control planes, both workers, the 5 nodes) show `(healthy)`; `snmp-exporter`, `prometheus` and `grafana` show `Up`; `cert-init` shows `Exited (0)`. Nodes need about 30 s to turn healthy.
+
+**Health:** each container has a real healthcheck. Control planes report healthy when the REST API answers. Nodes are healthy while the control plane accepts their heartbeats, so a revoked or partitioned node shows as `unhealthy`. The worker is healthy while its ingest loop runs with a working database connection.
+
+A one-command check of the whole network (5 nodes up, 20 links up, no alert, one leader, 5 SNMP agents):
+
+```powershell
+python scripts/demo.py --acts baseline
+```
+
+### Step 6 · Open the interfaces
+
+| Interface | URL | Sign in |
+| --- | --- | --- |
+| NetWatch console | http://localhost:8000 (or :8001, either replica works) | `admin` / `ADMIN_PASSWORD` (dev `netwatch-admin-dev`) |
+| Grafana | http://localhost:3000 | `admin` / `GRAFANA_ADMIN_PASSWORD` (dev `netwatch-grafana-dev`) |
+| Prometheus | http://localhost:9090 | none |
+
+### Step 7 · Run the demo and the tests
+
+- The full demonstration (normal operation, then four failures): see *Demo scenario* below and **[docs/demo-scenario.md](docs/demo-scenario.md)**.
+- Fault injection, benchmarks and unit tests: see *Verification & Testing* below.
+
+### Step 8 · Stop the stack
+
+Pause everything and keep the containers (restart with `docker compose start`):
+
+```powershell
+docker compose stop
+```
+
+Or stop and remove the containers (restart with `docker compose up -d`):
+
+```powershell
+docker compose down
+```
+
+Both keep your data (database, Prometheus history, Grafana, certificates). `docker compose down -v` also **erases all data volumes**; use it only to start from zero.
+
+### Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| `port is already allocated` on start | Another program uses one of the ports above. Stop it, or change the left-hand port in `docker-compose.yml`. |
+| A node stays `unhealthy` | Wait 30 s after start, check that both control planes are healthy, then read `docker compose logs node-3`. |
+| **AI diagnose** says AI is not configured | Set `GEMINI_API_KEY` in `.env`, then run `docker compose up -d ai-worker`. |
+| A fault is still active after an interrupted demo or chaos run | `python scripts/chaos.py clear`; for node-4's data link: `docker network connect --ip 172.29.0.13 data_net node-4`. |
+| `pytest` fails with a protobuf `VersionError` | Your Python's protobuf differs from the pinned one. Use a Python 3.12 virtual environment with `pip install -r requirements.txt`, or run the tests in Docker (see *Unit Tests*). |
+
+### Service Endpoints (reference)
 
 | Service | Container | Host Port(s) | Purpose |
 | --- | --- | --- | --- |
@@ -90,6 +167,7 @@ docker compose ps -a
 | **Control Plane 2 (Standby)** | `control-plane-2` | `http://localhost:8001` | Warm HA replica (auto-promotes in `< 5s` on leader loss) |
 | **TimescaleDB (PG 16)** | `timescaledb` | `localhost:5432` | Bitemporal topology, hypertables, `leader_epoch`, `audit_log` |
 | **NATS JetStream** | `nats-server-1` | `4222` (client), `8222` (HTTP) | `TELEMETRY` stream (`telemetry.>`) |
+| **SNMP exporter** | `snmp-exporter` | *None (internal, `:9116`)* | Translates each node's SNMP agent into Prometheus series |
 | **Prometheus** | `prometheus` | `http://localhost:9090` | Scrapes SNMP (via `snmp-exporter`), node_exporter and the control planes' `/metrics` every 15 s |
 | **Grafana** | `grafana` | `http://localhost:3000` | Dashboards *SNMP baseline (T0)* and *NetWatch overview (T1)* (`admin` / `GRAFANA_ADMIN_PASSWORD`, dev default `netwatch-grafana-dev`) |
 | **AI diagnostic worker** | `netwatch-ai-worker` | *None (internal, token-protected)* | Read-only Gemini diagnosis behind `POST /ai/diagnose` |
@@ -101,13 +179,14 @@ docker compose ps -a
 
 ### 1. Web Console
 
-Open **http://localhost:8000** (or **:8001**, either replica works) and sign in. The bootstrap admin is `admin` / the `ADMIN_PASSWORD` from `.env` (dev default `netwatch-admin-dev`).
+Open **http://localhost:8000** (or **:8001**, either replica works); it redirects to the sign-in page. The bootstrap admin is `admin` / the `ADMIN_PASSWORD` from `.env` (dev default `netwatch-admin-dev`). Roles: `viewer` (read only), `operator` (traces, fixes, alerts, AI), `admin` (also nodes and users).
 
 - **Live Topology Graph:** Displays declared links (dashed grey), observed healthy links (solid), and drift/degraded links (red), polling automatically every few seconds.
 - **History:** pick a range (30 min / 6 h / 24 h) and drag the slider. With **as known then** checked, the console shows what NetWatch believed at that moment (`known_at = at`); unchecked, it shows that moment with today's knowledge. See *Bitemporal History* below.
 - **Node tab:** click a node on the graph to see its status, Revoke/Reinstate (admin), and CPU, memory and `DATA_NET` throughput charts (15 min to 24 h, TimescaleDB `time_bucket`; hover or use the arrow keys for values; each chart has a data table).
 - **Topology tab:** edit the declared topology (add or remove links, admin cost, latency SLO, or declare everything currently observed) and save it. Drift and the latency alert SLOs are computed against it.
-- **Fixes:** *Diagnose drift* creates recommendations that carry an action. *Apply* runs it: it declares an undeclared observed link, or starts an evidence trace for a missing or lossy one. The result is recorded in the audit log.
+- **Fixes:** *Diagnose drift* creates recommendations that carry an action. *Apply* runs it: it declares an undeclared observed link, or starts an evidence trace for a missing or lossy one. *Dismiss* drops it. Either way the fix leaves the list at once, and the result is recorded in the audit log.
+- **AI diagnose:** asks the AI worker to explain the current state. The result opens in a window that stays until you close it, and each finding is added to *Fixes* with an `AI` badge (see *AI diagnosis*).
 - **Users tab (admin):** create users, change roles, and disable or enable accounts.
 
 ### SNMP agent on every node (planning S2)
@@ -285,6 +364,12 @@ pip install -r requirements.txt
 pytest -v
 ```
 
+Without a local Python 3.12, run the same tests in a throwaway container:
+
+```powershell
+docker run --rm -v "${PWD}:/src:ro" python:3.12-slim sh -c "cp -r /src /app && cd /app && pip install -q -r requirements/dev.txt && python -m pytest -q"
+```
+
 ### Continuous Integration
 
 `.github/workflows/ci.yml` runs on every push and pull request. It runs the unit tests with coverage, then boots the full stack on the runner, waits for all 5 nodes to be healthy, checks every container's healthcheck, and runs the fault-injection script.
@@ -328,7 +413,7 @@ pytest -v
 
 ### Phase 4 · API, Probes & UI — Complete
 
-- [x] **4.1** FastAPI REST API with JWT RBAC (`viewer`/`operator`), `POST /topology/desired`, bitemporal `GET /topology` (`at=`, `known_at=`), async `POST/GET /paths/trace`, audited node revocation & recommendation approval
+- [x] **4.1** FastAPI REST API with JWT RBAC (`viewer`/`operator`/`admin`), `POST /topology/desired`, bitemporal `GET /topology` (`at=`, `known_at=`), async `POST/GET /paths/trace`, audited node revocation & recommendation approval
 - [x] **4.2** Agent `ActiveProber` (ICMP/peer RTT & packet loss probes reported via `SubmitProbeResult` with `TIMEOUT` handling)
 - [x] **4.3** Cytoscape.js Web UI (`control_plane/ui/`) with declared/observed/drift styling, time-travel slider, live polling, and action controls
 
@@ -339,3 +424,11 @@ pytest -v
 - [x] **5.3** SNMP (`T0`) vs. NetWatch (`T1`) detection latency, overhead, and false-positive benchmarks
 - [x] **5.4** Wireshark `.pcap` captures and protocol annotations on `MGMT_NET` and `DATA_NET`
 - [x] **5.5** Final benchmark report & cold-start timing verification (`< 5 min`)
+
+### Phase 6 · Monitoring Baseline & Deliverables — Complete
+
+- [x] **S1** Architecture diagram, addressing plan and indicator list ([docs/architecture.md](docs/architecture.md))
+- [x] **S2** Permanent read-only SNMP agent on every node (`snmp/snmpd.conf`, MGMT_NET only)
+- [x] **S3** Prometheus with `snmp-exporter`, `node_exporter` and NetWatch `/metrics`
+- [x] **S4** Grafana dashboards: SNMP baseline (T0) and NetWatch overview (T1)
+- [x] **S8** Repeatable demo scenario with checked results (`scripts/demo.py`, [docs/demo-scenario.md](docs/demo-scenario.md))
