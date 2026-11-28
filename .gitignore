@@ -43,3 +43,5 @@ certs/nats/
 Thumbs.db
 .vscode/
 .idea/
+# Submission documents (report, README.docx, video scripts): kept locally, not in the repo
+deliverables/
