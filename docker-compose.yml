@@ -303,13 +303,29 @@ services:
     command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=7d"]
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
       - prometheus_data:/prometheus
     ports:
       - "9090:9090"
-    depends_on: [snmp-exporter]
+    depends_on: [snmp-exporter, alertmanager]
     networks:
       MGMT_NET:
         ipv4_address: 172.28.0.51
+
+  # Alert routing (planning S5): groups, deduplicates and routes Prometheus alerts. UI on :9093.
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    container_name: alertmanager
+    restart: unless-stopped
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager"]
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    ports:
+      - "9093:9093"
+    networks:
+      MGMT_NET:
+        ipv4_address: 172.28.0.53
 
   grafana:
     image: grafana/grafana:13.3.2
@@ -413,6 +429,7 @@ volumes:
   tsdb_data:
   prometheus_data:
   grafana_data:
+  alertmanager_data:
   jetstream_data:
 
 networks:

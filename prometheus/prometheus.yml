@@ -1,11 +1,22 @@
-# Prometheus for NetWatch (planning S3). Three sources, scraped every 15 s:
-#   snmp      the classic baseline: each node's snmpd (S2), polled through snmp_exporter
-#   node      node_exporter on each node (host CPU, memory, network)
-#   netwatch  the control planes' /metrics (node health, link loss/latency, alerts, leader)
+# Prometheus for NetWatch (planning S3). Three sources:
+#   snmp      the classic baseline: each node's snmpd (S2), polled through snmp_exporter, every 15 s
+#   node      node_exporter on each node (host CPU, memory, network), every 15 s
+#   netwatch  the control planes' /metrics (node health, link loss/latency, alerts, leader), every 5 s
 # snmp and node targets carry a `node` label (node-1..node-5) for the Grafana dashboards.
+# Alert rules (planning S5) live in alerts.yml, evaluated every 5 s; firing alerts go to Alertmanager.
+# The SNMP baseline keeps the usual 15 s poll so the T0/T1 comparison stays fair; NetWatch's state
+# is scraped faster because it is already aggregated (one leader, a few hundred series).
 global:
   scrape_interval: 15s
-  evaluation_interval: 15s
+  evaluation_interval: 5s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: [172.28.0.53:9093]
 
 scrape_configs:
   - job_name: snmp
@@ -46,5 +57,6 @@ scrape_configs:
         labels: {node: node-5}
 
   - job_name: netwatch
+    scrape_interval: 5s
     static_configs:
       - targets: [172.28.0.32:8000, 172.28.0.33:8000]

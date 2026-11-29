@@ -31,6 +31,7 @@ flowchart LR
         snmpx["snmp-exporter .50 :9116"]
         prom["prometheus .51 :9090"]
         graf["grafana .52 :3000"]
+        am["alertmanager .53 :9093"]
     end
 
     subgraph NODES["node-1 … node-5 (dual-homed)"]
@@ -46,6 +47,7 @@ flowchart LR
     browser -->|"HTTP :8000 / :8001"| cp1
     browser -->|":3000"| graf
     browser -->|":9090"| prom
+    browser -->|":9093"| am
 
     agent -->|"heartbeat every 5 s, gRPC mTLS :50051"| cp1
     agent -.->|"failover"| cp2
@@ -62,6 +64,7 @@ flowchart LR
     prom -->|"scrape /metrics"| cp1
     prom -->|"scrape /metrics"| cp2
     graf -->|"PromQL"| prom
+    prom -->|"firing alerts"| am
 ```
 
 ### Data flows
@@ -75,7 +78,8 @@ flowchart LR
 | Path traces | node → peer over DATA_NET (on demand) | traceroute (UDP) | on request |
 | SNMP baseline (T0) | prometheus → snmp-exporter → snmpd | SNMPv2c, read-only community, MGMT_NET only | 15 s |
 | Host metrics | prometheus → node_exporter | HTTP `:9100`, MGMT_NET only | 15 s |
-| NetWatch state (T1) | prometheus → control planes `/metrics` | HTTP `:8000` | 15 s |
+| NetWatch state (T1) | prometheus → control planes `/metrics` | HTTP `:8000` | 5 s |
+| Alerts | prometheus → alertmanager | HTTP `:9093` | rules evaluated every 5 s |
 | Dashboards | grafana → prometheus | PromQL over HTTP | 15 s refresh |
 
 ### High availability
@@ -113,6 +117,7 @@ flowchart LR
 | `.50–.59` monitoring | snmp-exporter | 172.28.0.50 | – | 9116/tcp | – |
 |  | prometheus | 172.28.0.51 | – | 9090/tcp | `localhost:9090` |
 |  | grafana | 172.28.0.52 | – | 3000/tcp | `localhost:3000` |
+|  | alertmanager | 172.28.0.53 | – | 9093/tcp | `localhost:9093` |
 
 All addresses are static, set in `docker-compose.yml`. The one-shot `cert-init` container has no
 fixed address. Inside a node, Docker decides which network becomes `eth0` and which `eth1`, so the
@@ -157,6 +162,12 @@ sees; T1 is what NetWatch adds.
 
 In Docker, all nodes share the host's kernel, so CPU, memory and load are the host's numbers and
 are identical on every node. Interface counters are per node.
+
+### Alerting
+
+Alerts come from two places, on the same thresholds:
+- NetWatch's `AlertEngine` (leader only): loss and latency per link, node unreachable. These are shown in the console and survive a failover.
+- Prometheus rules (`prometheus/alerts.yml`), routed by Alertmanager: `NodeDown`, `LinkDown`, `LinkPacketLoss`, `LinkHighLatency`, `LeaderCountWrong`, `ControlPlaneDown`, `SnmpAgentDown`, `NodeExporterDown`. Alertmanager groups them, mutes the echoes of a down node or a cut link, and routes them to a receiver.
 
 ### Why both T0 and T1
 

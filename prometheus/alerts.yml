@@ -1,0 +1,88 @@
+# Prometheus alert rules (planning S5), sent to Alertmanager (alertmanager/alertmanager.yml).
+#
+# NetWatch's own AlertEngine stays the source of truth for link alerts in the console (30 s
+# average, 15 s pending, hysteresis, survives failover). These rules give the same signals to
+# the standard Prometheus/Alertmanager chain, plus what only Prometheus sees: the SNMP and
+# node_exporter baselines and the monitoring stack itself.
+#
+# NetWatch series are aggregated across both control-plane replicas (max by ...), so a leader
+# failover, which moves the series from one replica to the other, does not split or re-fire them.
+#
+# `for` is kept short on NetWatch signals because they are already debounced at the source (a
+# node is offline only after 12 s without heartbeat; loss and "link down" are 30 s averages).
+# 5 s still requires two consecutive evaluations, so one odd scrape cannot fire an alert.
+groups:
+  - name: netwatch-network
+    rules:
+      - alert: NodeDown
+        expr: max by (node_id) (netwatch_node_up) == 0
+        for: 5s
+        labels: {severity: critical, node: "{{ $labels.node_id }}"}   # `node` matches the SNMP/node_exporter alerts
+        annotations:
+          summary: "{{ $labels.node_id }} is down"
+          description: "NetWatch has had no heartbeat from {{ $labels.node_id }} for over 12 s (node offline or revoked)."
+
+      - alert: LinkDown
+        expr: max by (src, dst) (netwatch_link_up) == 0
+        for: 5s
+        labels: {severity: critical}
+        annotations:
+          summary: "Link {{ $labels.src }} -> {{ $labels.dst }} is down"
+          description: "Every probe from {{ $labels.src }} to {{ $labels.dst }} in the last 30 s was lost (link cut)."
+
+      # Not for a link that was down in the last minute: right after a cut is repaired its 30 s
+      # average still holds the lost probes, and LinkDown already reported that incident.
+      - alert: LinkPacketLoss
+        expr: |
+          max by (src, dst) (netwatch_link_packet_loss_percent) > 2
+            and max by (src, dst) (netwatch_link_up) == 1
+            unless min_over_time((max by (src, dst) (netwatch_link_up))[1m:5s]) == 0
+        for: 15s
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value | humanize }}% packet loss on {{ $labels.src }} -> {{ $labels.dst }}"
+          description: "Mean probe loss over 30 s is above the 2 % threshold."
+
+      - alert: LinkHighLatency
+        expr: |
+          max by (src, dst) (netwatch_link_latency_ms) > 20
+            unless min_over_time((max by (src, dst) (netwatch_link_up))[1m:5s]) == 0
+        for: 15s
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value | humanize }} ms latency on {{ $labels.src }} -> {{ $labels.dst }}"
+          description: "Mean probe latency over 30 s is above 20 ms (the default latency objective)."
+
+  - name: netwatch-monitoring
+    rules:
+      - alert: LeaderCountWrong
+        expr: (sum(netwatch_control_plane_leader) or vector(0)) != 1
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value }} NetWatch leaders instead of 1"
+          description: "No control plane holds the leader lock (0), or more than one claims it."
+
+      - alert: ControlPlaneDown
+        expr: up{job="netwatch"} == 0
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: "Control plane {{ $labels.instance }} is not answering"
+          description: "Prometheus cannot scrape /metrics on {{ $labels.instance }}; the other replica keeps NetWatch running."
+
+      - alert: SnmpAgentDown
+        expr: up{job="snmp"} == 0
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: "SNMP agent on {{ $labels.node }} is not answering"
+          description: "The T0 baseline lost {{ $labels.node }} ({{ $labels.instance }})."
+
+      - alert: NodeExporterDown
+        expr: up{job="node"} == 0
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: "node_exporter on {{ $labels.node }} is not answering"
+          description: "Host metrics for {{ $labels.node }} are missing."

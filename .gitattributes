@@ -4,3 +4,4 @@ snmp/*.conf text eol=lf
 prometheus/*.yml text eol=lf
 grafana/**/*.yml text eol=lf
 grafana/**/*.json text eol=lf
+alertmanager/*.yml text eol=lf

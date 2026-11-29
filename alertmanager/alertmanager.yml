@@ -1,0 +1,36 @@
+# Alertmanager for NetWatch (planning S5). Receives the alerts of prometheus/alerts.yml,
+# groups them, removes duplicates and routes them. Open http://localhost:9093 to see them.
+#
+# The lab has no mail server or chat workspace, so the default receiver has no notifier:
+# alerts are visible in the Alertmanager UI and API (and in Grafana). To send notifications,
+# add for example an email_configs, slack_configs or webhook_configs block to `operators`.
+route:
+  receiver: operators
+  group_by: [alertname, severity]
+  group_wait: 10s        # gather alerts that fire together into one notification
+  group_interval: 1m
+  repeat_interval: 4h    # do not repeat an unchanged alert more often than this
+  routes:
+    - matchers: ['severity="critical"']
+      receiver: operators
+      group_wait: 5s
+
+receivers:
+  - name: operators
+    # Example (needs a reachable SMTP server):
+    # email_configs:
+    #   - to: noc@example.org
+    #     from: netwatch@example.org
+    #     smarthost: smtp.example.org:587
+
+# When a node is down, its SNMP agent and node_exporter are down too: show the cause (NodeDown),
+# not the echoes. `equal: [node]` limits this to the same node; other nodes' alerts are untouched.
+inhibit_rules:
+  - source_matchers: ['alertname="NodeDown"']
+    target_matchers: ['alertname=~"SnmpAgentDown|NodeExporterDown"']
+    equal: [node]
+  # A cut link also shows loss (while its 30 s average climbs to 100 %) and odd latency:
+  # while LinkDown fires for a link, mute those two alerts on the same link.
+  - source_matchers: ['alertname="LinkDown"']
+    target_matchers: ['alertname=~"LinkPacketLoss|LinkHighLatency"']
+    equal: [src, dst]

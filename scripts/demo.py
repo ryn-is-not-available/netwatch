@@ -14,8 +14,9 @@ Acts (see docs/demo-scenario.md for what to show on screen):
   failover  the leader control plane stopped, then started again
 
 Every fault is undone afterwards, also on Ctrl+C or an error. Checks read the leader's
-unauthenticated /metrics and Prometheus (T0, SNMP), so no credentials are needed. Standard
-library only; scripts/chaos.py provides the Docker and netem helpers.
+unauthenticated /metrics, Prometheus (T0, SNMP) and Alertmanager (the alert each fault must
+raise, then an empty list after recovery), so no credentials are needed. Standard library only;
+scripts/chaos.py provides the Docker and netem helpers.
 """
 from __future__ import annotations
 
@@ -36,6 +37,7 @@ NODES = [f"node-{i}" for i in range(1, 6)]
 DATA_IP = {f"node-{i}": f"172.29.0.{9 + i}" for i in range(1, 6)}
 CONTROL_PLANES = {8000: "control-plane-1", 8001: "control-plane-2"}
 PROMETHEUS = "http://localhost:9090"
+ALERTMANAGER = "http://localhost:9093"
 ACTS = ["baseline", "loss", "cut", "stop", "failover"]
 
 
@@ -59,6 +61,16 @@ def values(text: str, name: str, **labels: str) -> list[float]:
         if line.startswith(name + "{") and all(f'{k}="{v}"' in line for k, v in labels.items()):
             out.append(float(line.rsplit(" ", 1)[1]))
     return out
+
+
+def am_alerts() -> list[dict[str, str]] | None:
+    """Labels of the alerts Alertmanager is currently showing (active, not silenced or inhibited),
+    or None if Alertmanager is not reachable."""
+    try:
+        url = f"{ALERTMANAGER}/api/v2/alerts?active=true&silenced=false&inhibited=false"
+        return [a["labels"] for a in json.load(urllib.request.urlopen(url, timeout=3))]
+    except OSError:
+        return None
 
 
 def promql(query: str) -> float | None:
@@ -90,6 +102,25 @@ class Act:
                 self.checks.append({"check": what, "ok": True, "seconds": secs})
                 return True
             time.sleep(0.5)
+        print(f"  FAIL  after {timeout_s:.0f} s: {what}", flush=True)
+        self.checks.append({"check": what, "ok": False, "seconds": None})
+        return False
+
+    def expect_alertmanager(self, what: str, check: Callable[[list[dict[str, str]]], bool], timeout_s: float = 120) -> bool:
+        """Like expect(), but on the alerts Alertmanager shows (Prometheus rules, planning S5).
+        Skipped, not failed, when Alertmanager is not running."""
+        if am_alerts() is None:
+            self.note(f"Alertmanager not reachable, skipped: {what}")
+            return True
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            alerts = am_alerts()
+            if alerts is not None and check(alerts):
+                secs = round(time.time() - self.start, 1)
+                print(f"  ok   {secs:6.1f} s  {what}  (Alertmanager)", flush=True)
+                self.checks.append({"check": what, "ok": True, "seconds": secs})
+                return True
+            time.sleep(1)
         print(f"  FAIL  after {timeout_s:.0f} s: {what}", flush=True)
         self.checks.append({"check": what, "ok": False, "seconds": None})
         return False
@@ -130,6 +161,8 @@ def act_loss(hold: float) -> Act:
                  lambda t: sum(1 for v in values(t, "netwatch_link_packet_loss_percent", dst="node-3") if v > 2) >= 2)
         a.expect("T1: loss alert open", lambda t: sum(values(t, "netwatch_alerts_open")) > 0, 60)
         a.expect("node-3 itself stays up", lambda t: values(t, "netwatch_node_up", node_id="node-3") == [1.0])
+        a.expect_alertmanager("Alertmanager: LinkPacketLoss firing on node-3 links",
+                              lambda al: any(x.get("alertname") == "LinkPacketLoss" and "node-3" in (x.get("src"), x.get("dst")) for x in al))
         a.note(f"holding the fault {hold:.0f} s: show the red links, the alert and Grafana T1 vs T0")
         time.sleep(hold)
         errors_after = promql(errors_query)
@@ -137,6 +170,7 @@ def act_loss(hold: float) -> Act:
             a.note(f"T0: SNMP errors+discards on node-3 changed by {errors_after - errors_before:.0f} (SNMP does not see path loss)")
     a.mark()
     a.expect("recovered: all green again", healthy, 120)
+    a.expect_alertmanager("Alertmanager: no active alert left", lambda al: not al)
     return a
 
 
@@ -151,12 +185,15 @@ def act_cut(hold: float) -> Act:
         snmp = promql('up{job="snmp",node="node-4"}')
         if snmp is not None:
             a.note(f"T0: SNMP agent on node-4 {'still answers' if snmp == 1 else 'down'} (it is polled over MGMT_NET)")
+        a.expect_alertmanager("Alertmanager: LinkDown firing on node-4 links",
+                              lambda al: any(x.get("alertname") == "LinkDown" and "node-4" in (x.get("src"), x.get("dst")) for x in al))
         a.note(f"holding the cut {hold:.0f} s: show node-4's links in the console and on Grafana T1")
         time.sleep(hold)
     finally:
         docker("network", "connect", "--ip", DATA_IP["node-4"], "data_net", "node-4", check=False)
     a.mark()
     a.expect("recovered: all green again", healthy, 180)
+    a.expect_alertmanager("Alertmanager: no active alert left", lambda al: not al)
     return a
 
 
@@ -166,6 +203,8 @@ def act_stop(hold: float) -> Act:
     try:
         a.expect("T1: node-5 offline", lambda t: values(t, "netwatch_node_status", node_id="node-5", status="offline") == [1.0])
         a.expect("T1: 'Node unreachable' alert open", lambda t: sum(values(t, "netwatch_alerts_open")) > 0)
+        a.expect_alertmanager("Alertmanager: NodeDown firing for node-5",
+                              lambda al: any(x.get("alertname") == "NodeDown" and x.get("node_id") == "node-5" for x in al))
         a.note(f"holding {hold:.0f} s: node-5 red in the console; T0 loses the SNMP agent at its next poll (15 s)")
         time.sleep(hold)
         snmp = promql('up{job="snmp",node="node-5"}')
@@ -175,6 +214,7 @@ def act_stop(hold: float) -> Act:
         docker("start", "node-5", check=False)
     a.mark()
     a.expect("recovered: all green again", healthy, 180)
+    a.expect_alertmanager("Alertmanager: no active alert left", lambda al: not al)
     return a
 
 

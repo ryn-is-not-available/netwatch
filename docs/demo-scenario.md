@@ -16,13 +16,14 @@ can be rehearsed unattended and run live with pauses.
    docker compose ps
    ```
 
-2. Open three browser tabs:
+2. Open four browser tabs:
 
    | Tab | URL | Sign in |
    | --- | --- | --- |
    | NetWatch console | http://localhost:8000 | `admin` / `ADMIN_PASSWORD` (dev `netwatch-admin-dev`) |
    | Grafana T1, NetWatch overview | http://localhost:3000/d/netwatch-overview | `admin` / `GRAFANA_ADMIN_PASSWORD` (dev `netwatch-grafana-dev`) |
    | Grafana T0, SNMP baseline | http://localhost:3000/d/snmp-baseline | same |
+   | Alertmanager | http://localhost:9093 | none |
 
 3. Rehearse once unattended. Every act must print `PASS`:
 
@@ -66,6 +67,7 @@ Talking points:
 | node-3 itself | stays up, because its heartbeats use MGMT_NET |
 | **T0: SNMP errors + discards on node-3** | **+0: SNMP doesn't see it** |
 | Recovery after the fault is removed | all green in 30.5 s (the alert waits for loss ≤ 1 %) |
+| Alertmanager: `LinkPacketLoss` on node-3's links | 26–29 s (measured 2026-11-29) |
 
 Show the red links and their hover card in the console (loss per direction), *Link packet loss*
 on Grafana T1, and the flat *Interface errors* panel on T0. Optionally press **AI diagnose**
@@ -83,6 +85,9 @@ common factor and cited the affected links.
 | node-4 itself | stays up: only its data path is cut |
 | **T0: SNMP agent on node-4** | **still answers, so SNMP reports nothing wrong** |
 | Recovery after reconnecting | all green in 37.9 s |
+| Alertmanager: `LinkDown` on node-4's links | about 35 s, as one group of 8 alerts (measured 2026-11-29) |
+
+On the Alertmanager tab, show the single `LinkDown` group, then the empty list once it has recovered.
 
 This is the clearest T0 vs T1 difference: the node is healthy, so SNMP is happy, but it can no
 longer reach anyone on the data network.
@@ -97,6 +102,7 @@ longer reach anyone on the data network.
 | T1: *Node unreachable* alert | 12.7 s |
 | T0: SNMP agent on node-5 | down at its next poll (every 15 s) |
 | Recovery after start | all green in 16.2 s |
+| Alertmanager: `NodeDown` for node-5 | 21–23 s (measured 2026-11-29) |
 
 Show node-5 turning red in the console, then its links disappearing. On Grafana T1, show the
 *Node health* timeline.

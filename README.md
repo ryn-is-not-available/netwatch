@@ -15,7 +15,7 @@ See **[docs/architecture.md](docs/architecture.md)** for the architecture diagra
 - **Ingestion & Bitemporal Storage (`worker/`, `db/`):** NATS JetStream (`TELEMETRY` stream) feeding a deduplicating batch worker (`boot_id`, `seq_id`) into PostgreSQL 16 + TimescaleDB hypertables with non-overlapping bitemporal `tstzrange` intervals (`valid_during`, `recorded_during`).
 - **Web Console (`control_plane/ui/`):** a sign-in page (`/login`) and a console with a live Cytoscape.js topology map (declared vs. observed links, drift highlights), a bitemporal time-travel slider, node charts, a topology editor, and operator controls (`Trace`, `Diagnose drift`, `AI diagnose`, `Apply/Dismiss` fixes, `Revoke`).
 - **AI Diagnosis (`ai_worker/`):** a sandboxed, read-only Gemini worker that explains the network state; every finding must cite evidence, and the citations are verified.
-- **Monitoring Baseline (`snmp/`, `prometheus/`, `grafana/`):** a permanent read-only SNMP agent on every node, Prometheus scraping SNMP (through `snmp-exporter`), `node_exporter` and NetWatch's own `/metrics`, and two Grafana dashboards that compare classic SNMP monitoring (T0) with NetWatch (T1).
+- **Monitoring Baseline (`snmp/`, `prometheus/`, `grafana/`):** a permanent read-only SNMP agent on every node, Prometheus scraping SNMP (through `snmp-exporter`), `node_exporter` and NetWatch's own `/metrics`, two Grafana dashboards that compare classic SNMP monitoring (T0) with NetWatch (T1), and Prometheus alert rules routed by Alertmanager.
 
 ## Project Structure
 
@@ -34,14 +34,15 @@ netwatch/
 ├── ai_worker/           # Read-only Gemini diagnosis service (evidence, structured output, citation checks)
 ├── certs/               # PKI helpers (CA, server certs, node CSR signing); generated keys are gitignored
 ├── snmp/                # snmpd.conf: read-only SNMP agent on every node (MGMT_NET only)
-├── prometheus/          # prometheus.yml: scrape jobs for SNMP, node_exporter and NetWatch /metrics
+├── prometheus/          # prometheus.yml (scrape jobs) and alerts.yml (8 alert rules)
+├── alertmanager/        # alertmanager.yml: alert grouping, routing and inhibition
 ├── grafana/             # Provisioned datasource and the T0 (SNMP) / T1 (NetWatch) dashboards
 ├── scripts/             # PKI bootstrap, proto codegen, demo.py, chaos.py, benchmark.py, fault-injection check
 ├── docs/                # Architecture & addressing plan, demo scenario, benchmark report, packet captures
 ├── requirements/        # Pinned Python dependencies per service
 ├── tests/               # Unit test suite (60 tests)
 ├── .github/workflows/   # CI: unit tests, then the full stack on a fresh runner
-└── docker-compose.yml   # Full local topology: 14 long-running containers + the one-shot cert-init
+└── docker-compose.yml   # Full local topology: 15 long-running containers + the one-shot cert-init
 ```
 
 ---
@@ -56,7 +57,7 @@ netwatch/
 | **Git** | getting the code | `git --version` |
 | **Python 3.12+** | the demo, chaos and benchmark scripts (standard library only) and the unit tests | `python --version` |
 
-Start Docker Desktop and wait until it says it is running. These ports must be free on the host: `8000`, `8001`, `3000`, `9090`, `5432`, `4222`, `8222`. The commands below are for PowerShell; on Linux or macOS they are the same, except `Copy-Item` becomes `cp`.
+Start Docker Desktop and wait until it says it is running. These ports must be free on the host: `8000`, `8001`, `3000`, `9090`, `9093`, `5432`, `4222`, `8222`. The commands below are for PowerShell; on Linux or macOS they are the same, except `Copy-Item` becomes `cp`.
 
 ### Step 2 · Get the code
 
@@ -88,7 +89,7 @@ Copy-Item .env.example .env
 docker compose up -d --build
 ```
 
-This builds the images and starts TimescaleDB, NATS JetStream, `control-plane-1` and `control-plane-2`, the ingestion worker, the AI worker, `snmp-exporter`, Prometheus, Grafana, and `node-1` to `node-5`. The first build takes a few minutes; after that, a start from empty volumes reaches five healthy nodes in about 30 s and a fully observed mesh in about 46 s (see `docs/BENCHMARK.md`).
+This builds the images and starts TimescaleDB, NATS JetStream, `control-plane-1` and `control-plane-2`, the ingestion worker, the AI worker, `snmp-exporter`, Prometheus, Alertmanager, Grafana, and `node-1` to `node-5`. The first build takes a few minutes; after that, a start from empty volumes reaches five healthy nodes in about 30 s and a fully observed mesh in about 46 s (see `docs/BENCHMARK.md`).
 
 On the first run, the one-shot `cert-init` container creates the PKI in `certs/` (Root CA, control-plane and NATS server certificates, and `certs/public/ca.crt`) before the control planes start. Later runs keep the existing files. Generated keys and certificates are gitignored and never committed.
 
@@ -110,7 +111,7 @@ To rotate the PKI, stop the stack, delete the generated `*.key`/`*.crt` files an
 docker compose ps -a
 ```
 
-You should see 14 long-running containers. The 11 that have a healthcheck (database, NATS, both control planes, both workers, the 5 nodes) show `(healthy)`; `snmp-exporter`, `prometheus` and `grafana` show `Up`; `cert-init` shows `Exited (0)`. Nodes need about 30 s to turn healthy.
+You should see 15 long-running containers. The 11 that have a healthcheck (database, NATS, both control planes, both workers, the 5 nodes) show `(healthy)`; `snmp-exporter`, `prometheus`, `alertmanager` and `grafana` show `Up`; `cert-init` shows `Exited (0)`. Nodes need about 30 s to turn healthy.
 
 **Health:** each container has a real healthcheck. Control planes report healthy when the REST API answers. Nodes are healthy while the control plane accepts their heartbeats, so a revoked or partitioned node shows as `unhealthy`. The worker is healthy while its ingest loop runs with a working database connection.
 
@@ -127,6 +128,7 @@ python scripts/demo.py --acts baseline
 | NetWatch console | http://localhost:8000 (or :8001, either replica works) | `admin` / `ADMIN_PASSWORD` (dev `netwatch-admin-dev`) |
 | Grafana | http://localhost:3000 | `admin` / `GRAFANA_ADMIN_PASSWORD` (dev `netwatch-grafana-dev`) |
 | Prometheus | http://localhost:9090 | none |
+| Alertmanager | http://localhost:9093 | none |
 
 ### Step 7 · Run the demo and the tests
 
@@ -168,7 +170,8 @@ Both keep your data (database, Prometheus history, Grafana, certificates). `dock
 | **TimescaleDB (PG 16)** | `timescaledb` | `localhost:5432` | Bitemporal topology, hypertables, `leader_epoch`, `audit_log` |
 | **NATS JetStream** | `nats-server-1` | `4222` (client), `8222` (HTTP) | `TELEMETRY` stream (`telemetry.>`) |
 | **SNMP exporter** | `snmp-exporter` | *None (internal, `:9116`)* | Translates each node's SNMP agent into Prometheus series |
-| **Prometheus** | `prometheus` | `http://localhost:9090` | Scrapes SNMP (via `snmp-exporter`), node_exporter and the control planes' `/metrics` every 15 s |
+| **Prometheus** | `prometheus` | `http://localhost:9090` | Scrapes SNMP (via `snmp-exporter`) and node_exporter every 15 s and the control planes' `/metrics` every 5 s; evaluates the alert rules |
+| **Alertmanager** | `alertmanager` | `http://localhost:9093` | Groups, deduplicates and routes the Prometheus alerts |
 | **Grafana** | `grafana` | `http://localhost:3000` | Dashboards *SNMP baseline (T0)* and *NetWatch overview (T1)* (`admin` / `GRAFANA_ADMIN_PASSWORD`, dev default `netwatch-grafana-dev`) |
 | **AI diagnostic worker** | `netwatch-ai-worker` | *None (internal, token-protected)* | Read-only Gemini diagnosis behind `POST /ai/diagnose` |
 | **Monitored Nodes (×5)** | `node-1` .. `node-5` | *None (outbound-only)* | snmpd `:161/udp` and node_exporter `:9100` answer on `MGMT_NET` only. Dual-homed on `MGMT_NET` and `DATA_NET` (Docker picks which is `eth0`/`eth1`; the agent finds the data interface by its `172.29.0.x` address) |
@@ -201,7 +204,7 @@ docker exec node-2 snmpwalk -v2c -c public 172.28.0.40 1.3.6.1.2.1.31.1.1.1.1
 
 ### Prometheus and exporters (planning S3)
 
-**Prometheus** (`http://localhost:9090`, config in `prometheus/prometheus.yml`) scrapes three sources every 15 s:
+**Prometheus** (`http://localhost:9090`, config in `prometheus/prometheus.yml`) scrapes three sources: SNMP and node_exporter every 15 s, as a classic poller would, and NetWatch's `/metrics` every 5 s:
 
 | Job | Source | Example series |
 | --- | --- | --- |
@@ -229,6 +232,29 @@ Invoke-RestMethod "http://localhost:9090/api/v1/query?query=netwatch_link_packet
 The two dashboards side by side are the T0 → T1 comparison. Measured with `python scripts/chaos.py loss node-3 --pct 30`: on T0, the SNMP error and discard counters stayed at 0 on every node, because packets dropped on the path aren't interface errors. On T1, all 8 node-3 links showed 16–33 % loss within about 8 s, and an alert fired after about 24 s.
 - In Docker, node_exporter reports the host's CPU and memory (all nodes share one kernel), so those panels are identical across nodes. Network counters are per node.
 - Sign-up, anonymous access, usage reporting and update checks are turned off.
+
+### Alerts with Alertmanager (planning S5)
+
+Prometheus evaluates the rules in `prometheus/alerts.yml` every 5 s and sends the firing ones to **Alertmanager** (`http://localhost:9093`, config in `alertmanager/alertmanager.yml`). Alertmanager groups them, removes duplicates and routes them to a receiver.
+
+| Alert | Severity | Fires when |
+| --- | --- | --- |
+| `NodeDown` | critical | NetWatch marks a node offline (no heartbeat for 12 s) |
+| `LinkDown` | critical | every probe on a link was lost for 30 s (a cut) |
+| `LinkPacketLoss` | warning | 30 s mean loss on a link above 2 % for 15 s (not on a link that was down in the last minute) |
+| `LinkHighLatency` | warning | 30 s mean latency above 20 ms for 15 s |
+| `LeaderCountWrong` | critical | not exactly one control-plane leader for 30 s |
+| `ControlPlaneDown` | warning | a control plane's `/metrics` does not answer for 30 s |
+| `SnmpAgentDown`, `NodeExporterDown` | warning | a baseline exporter does not answer for 30 s |
+
+- **Two alert paths, one truth:** NetWatch's own `AlertEngine` still raises the alerts shown in the console. The Prometheus rules turn the same NetWatch signals into standard alerts, and add what only Prometheus sees (SNMP and node_exporter targets, the monitoring stack itself).
+- **Less noise:** the 8 `LinkDown` alerts of a cut node (4 links, both directions) arrive as one group. While `NodeDown` fires for a node, its `SnmpAgentDown`/`NodeExporterDown` alerts are muted. While `LinkDown` fires for a link, its loss and latency alerts are muted. As a cut builds up, its loss average climbs to 100 %, so a short `LinkPacketLoss` warning comes first, then `LinkDown` takes over.
+- **Measured** with `scripts/demo.py`, which checks Alertmanager in every act: `LinkPacketLoss` for 30 % loss on node-3 at about 26–29 s, `LinkDown` for the node-4 cut at about 35 s, `NodeDown` for a stopped node-5 at about 21–23 s, each within a few seconds of NetWatch's own alert. All alerts cleared after recovery.
+- **Notifications:** the lab has no mail server or chat workspace, so the `operators` receiver only shows alerts in the Alertmanager UI and in Grafana (*Prometheus alerts firing* table on the NetWatch overview). Add an `email_configs`, `slack_configs` or `webhook_configs` block to it to send them.
+
+```powershell
+Invoke-RestMethod "http://localhost:9093/api/v2/alerts" | Select-Object -ExpandProperty labels
+```
 
 ### AI diagnosis
 
@@ -304,7 +330,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\verify_fault_injection.ps1
 
 ### Demo scenario (planning S8)
 
-`scripts/demo.py` runs the demo from **[docs/demo-scenario.md](docs/demo-scenario.md)**: normal operation, 30 % loss on node-3, a cut DATA_NET link on node-4, node-5 stopped, and a control-plane failover. Each act checks what NetWatch (T1) and SNMP (T0) report, prints the detection time and undoes the fault. Add `--pause --hold 30` for a live presentation.
+`scripts/demo.py` runs the demo from **[docs/demo-scenario.md](docs/demo-scenario.md)**: normal operation, 30 % loss on node-3, a cut DATA_NET link on node-4, node-5 stopped, and a control-plane failover. Each act checks what NetWatch (T1), SNMP (T0) and Alertmanager report, prints the detection time and undoes the fault. Add `--pause --hold 30` for a live presentation.
 
 ```powershell
 python scripts/demo.py
